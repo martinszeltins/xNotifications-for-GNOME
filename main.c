@@ -9,6 +9,7 @@
 #define TOAST_MARGIN 20
 #define TOAST_GAP 10
 #define EM_DASH "\xE2\x80\x94"
+#define BOOT_ID_PATH "/proc/sys/kernel/random/boot_id"
 
 static const gchar *TOAST_CSS =
     "window.toast-window {"
@@ -94,6 +95,7 @@ static GHashTable *shown_ids = NULL;
 static GFileMonitor *file_monitor = NULL;
 static GFileMonitor *dir_monitor = NULL;
 static GtkApplication *app = NULL;
+static gchar *boot_id = NULL;
 
 static void apply_toast_css(void) {
   GtkCssProvider *provider = gtk_css_provider_new();
@@ -113,28 +115,85 @@ static gchar *app_directory(void) {
   return dir;
 }
 
+static gchar *current_boot_id(void) {
+  gchar *contents = NULL;
+  if (!g_file_get_contents(BOOT_ID_PATH, &contents, NULL, NULL) || contents == NULL)
+    return g_strdup("unknown");
+  g_strstrip(contents);
+  if (contents[0] == '\0') {
+    g_free(contents);
+    return g_strdup("unknown");
+  }
+  return contents;
+}
+
+static void write_read_header(void) {
+  FILE *file = fopen(read_path, "w");
+  if (file == NULL)
+    return;
+  fprintf(file, "boot=%s\n", boot_id);
+  fclose(file);
+}
+
+static void reset_read_state(void) {
+  if (read_ids != NULL)
+    g_hash_table_remove_all(read_ids);
+  if (shown_ids != NULL)
+    g_hash_table_remove_all(shown_ids);
+  write_read_header();
+}
+
 static void load_read_ids(void) {
   read_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
   gchar *contents = NULL;
   gsize length = 0;
-  if (!g_file_get_contents(read_path, &contents, &length, NULL) || contents == NULL)
+  if (!g_file_get_contents(read_path, &contents, &length, NULL) || contents == NULL) {
+    write_read_header();
     return;
+  }
 
   gchar **lines = g_strsplit(contents, "\n", -1);
-  for (gint index = 0; lines[index] != NULL; index++) {
+  g_free(contents);
+
+  gboolean valid_boot = FALSE;
+  if (lines[0] != NULL) {
+    g_strstrip(lines[0]);
+    if (g_str_has_prefix(lines[0], "boot=")) {
+      const gchar *stored_boot = lines[0] + 5;
+      if (g_strcmp0(stored_boot, boot_id) == 0)
+        valid_boot = TRUE;
+    }
+  }
+
+  if (!valid_boot) {
+    g_strfreev(lines);
+    reset_read_state();
+    return;
+  }
+
+  for (gint index = 1; lines[index] != NULL; index++) {
     g_strstrip(lines[index]);
     if (lines[index][0] == '\0')
       continue;
     g_hash_table_add(read_ids, g_strdup(lines[index]));
   }
   g_strfreev(lines);
-  g_free(contents);
 }
 
 static void mark_read(const gchar *id) {
   if (g_hash_table_contains(read_ids, id))
     return;
   g_hash_table_add(read_ids, g_strdup(id));
+
+  if (!g_file_test(read_path, G_FILE_TEST_EXISTS)) {
+    FILE *file = fopen(read_path, "w");
+    if (file == NULL)
+      return;
+    fprintf(file, "boot=%s\n%s\n", boot_id, id);
+    fclose(file);
+    return;
+  }
 
   FILE *file = fopen(read_path, "a");
   if (file == NULL)
@@ -253,10 +312,13 @@ static void show_toast(const gchar *id, const gchar *body) {
   gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
   gtk_window_set_resizable(GTK_WINDOW(window), FALSE);
   gtk_window_set_keep_above(GTK_WINDOW(window), TRUE);
+  gtk_window_set_accept_focus(GTK_WINDOW(window), FALSE);
+  gtk_window_set_focus_on_map(GTK_WINDOW(window), FALSE);
   gtk_window_set_skip_taskbar_hint(GTK_WINDOW(window), TRUE);
   gtk_window_set_skip_pager_hint(GTK_WINDOW(window), TRUE);
   gtk_window_set_type_hint(GTK_WINDOW(window), GDK_WINDOW_TYPE_HINT_NOTIFICATION);
   gtk_window_set_default_size(GTK_WINDOW(window), TOAST_WIDTH, -1);
+  gtk_widget_set_can_focus(window, FALSE);
   gtk_widget_set_app_paintable(window, TRUE);
   gtk_style_context_add_class(gtk_widget_get_style_context(window), "toast-window");
   gtk_application_add_window(app, GTK_WINDOW(window));
@@ -292,6 +354,8 @@ static void show_toast(const gchar *id, const gchar *body) {
 
   GtkWidget *close_button = gtk_button_new_with_label("Close");
   GtkWidget *close_all_button = gtk_button_new_with_label("Close All");
+  gtk_widget_set_can_focus(close_button, FALSE);
+  gtk_widget_set_can_focus(close_all_button, FALSE);
   gtk_style_context_add_class(gtk_widget_get_style_context(close_button), "toast-button");
   gtk_style_context_add_class(gtk_widget_get_style_context(close_button), "primary");
   gtk_style_context_add_class(gtk_widget_get_style_context(close_all_button), "toast-button");
@@ -306,7 +370,6 @@ static void show_toast(const gchar *id, const gchar *body) {
   g_hash_table_add(shown_ids, g_strdup(id));
 
   gtk_widget_show_all(window);
-  gtk_window_present(GTK_WINDOW(window));
   restack_toasts();
 }
 
@@ -429,6 +492,8 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
   gchar *directory = app_directory();
   read_path = g_build_filename(directory, "read", NULL);
   g_free(directory);
+
+  boot_id = current_boot_id();
 
   const gchar *runtime_dir = g_getenv("XDG_RUNTIME_DIR");
   if (runtime_dir == NULL || runtime_dir[0] == '\0')

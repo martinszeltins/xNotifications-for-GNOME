@@ -33,7 +33,9 @@ N HELLO —
 4. **Close** marks that notification as read and dismisses it.
 5. **Close All** marks every currently shown notification as read and dismisses them all.
 
-Read state is stored in a `read` file next to the app binary (one id per line). Each notification is identified by its byte offset in the notifications file, so identical messages can still appear separately.
+Read state is stored in a `read` file next to the app binary. Each notification is identified by its byte offset in the notifications file, so identical messages can still appear separately.
+
+The runtime notifications file is cleared on reboot (it lives under `$XDG_RUNTIME_DIR`). The `read` file is therefore **boot-scoped**: it starts with `boot=<boot-id>` from `/proc/sys/kernel/random/boot_id`. After a reboot, old offsets are discarded so they cannot hide new notifications. A missing notifications file is ignored until it appears again — the app does not crash.
 
 ## Build
 
