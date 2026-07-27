@@ -96,6 +96,8 @@ static GFileMonitor *file_monitor = NULL;
 static GFileMonitor *dir_monitor = NULL;
 static GtkApplication *app = NULL;
 static gchar *boot_id = NULL;
+static gboolean have_notifications_size = FALSE;
+static gsize last_notifications_size = 0;
 
 static void apply_toast_css(void) {
   GtkCssProvider *provider = gtk_css_provider_new();
@@ -127,11 +129,22 @@ static gchar *current_boot_id(void) {
   return contents;
 }
 
-static void write_read_header(void) {
+static void persist_read_file(void) {
   FILE *file = fopen(read_path, "w");
   if (file == NULL)
     return;
+
   fprintf(file, "boot=%s\n", boot_id);
+  fprintf(file, "size=%zu\n", last_notifications_size);
+
+  if (read_ids != NULL) {
+    GHashTableIter iterator;
+    gpointer key = NULL;
+    g_hash_table_iter_init(&iterator, read_ids);
+    while (g_hash_table_iter_next(&iterator, &key, NULL))
+      fprintf(file, "%s\n", (const gchar *)key);
+  }
+
   fclose(file);
 }
 
@@ -140,16 +153,20 @@ static void reset_read_state(void) {
     g_hash_table_remove_all(read_ids);
   if (shown_ids != NULL)
     g_hash_table_remove_all(shown_ids);
-  write_read_header();
+  last_notifications_size = 0;
+  have_notifications_size = TRUE;
+  persist_read_file();
 }
 
 static void load_read_ids(void) {
   read_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  have_notifications_size = FALSE;
+  last_notifications_size = 0;
 
   gchar *contents = NULL;
   gsize length = 0;
   if (!g_file_get_contents(read_path, &contents, &length, NULL) || contents == NULL) {
-    write_read_header();
+    persist_read_file();
     return;
   }
 
@@ -176,6 +193,11 @@ static void load_read_ids(void) {
     g_strstrip(lines[index]);
     if (lines[index][0] == '\0')
       continue;
+    if (g_str_has_prefix(lines[index], "size=")) {
+      last_notifications_size = g_ascii_strtoull(lines[index] + 5, NULL, 10);
+      have_notifications_size = TRUE;
+      continue;
+    }
     g_hash_table_add(read_ids, g_strdup(lines[index]));
   }
   g_strfreev(lines);
@@ -185,21 +207,7 @@ static void mark_read(const gchar *id) {
   if (g_hash_table_contains(read_ids, id))
     return;
   g_hash_table_add(read_ids, g_strdup(id));
-
-  if (!g_file_test(read_path, G_FILE_TEST_EXISTS)) {
-    FILE *file = fopen(read_path, "w");
-    if (file == NULL)
-      return;
-    fprintf(file, "boot=%s\n%s\n", boot_id, id);
-    fclose(file);
-    return;
-  }
-
-  FILE *file = fopen(read_path, "a");
-  if (file == NULL)
-    return;
-  fprintf(file, "%s\n", id);
-  fclose(file);
+  persist_read_file();
 }
 
 static void restack_toasts(void) {
@@ -374,6 +382,17 @@ static void show_toast(const gchar *id, const gchar *body) {
 }
 
 static void scan_notifications(void) {
+  if (!g_file_test(notifications_path, G_FILE_TEST_EXISTS)) {
+    if (have_notifications_size && last_notifications_size > 0)
+      reset_read_state();
+    else if (g_hash_table_size(read_ids) > 0)
+      reset_read_state();
+    have_notifications_size = TRUE;
+    last_notifications_size = 0;
+    persist_read_file();
+    return;
+  }
+
   gchar *contents = NULL;
   gsize length = 0;
   GError *error = NULL;
@@ -382,6 +401,18 @@ static void scan_notifications(void) {
     if (error != NULL)
       g_error_free(error);
     return;
+  }
+
+  /* Truncate/clear (also on startup via persisted size=): offsets no longer valid. */
+  if (have_notifications_size && length < last_notifications_size)
+    reset_read_state();
+  else if (!have_notifications_size && g_hash_table_size(read_ids) > 0 && length == 0)
+    reset_read_state();
+
+  if (!have_notifications_size || last_notifications_size != length) {
+    last_notifications_size = length;
+    have_notifications_size = TRUE;
+    persist_read_file();
   }
 
   const gchar *cursor = contents;

@@ -35,7 +35,7 @@ N HELLO —
 
 Read state is stored in a `read` file next to the app binary. Each notification is identified by its byte offset in the notifications file, so identical messages can still appear separately.
 
-The runtime notifications file is cleared on reboot (it lives under `$XDG_RUNTIME_DIR`). The `read` file is therefore **boot-scoped**: it starts with `boot=<boot-id>` from `/proc/sys/kernel/random/boot_id`. After a reboot, old offsets are discarded so they cannot hide new notifications. A missing notifications file is ignored until it appears again — the app does not crash.
+The runtime notifications file is cleared on reboot (it lives under `$XDG_RUNTIME_DIR`). The `read` file is therefore **boot-scoped**: it starts with `boot=<boot-id>` from `/proc/sys/kernel/random/boot_id`, plus a persisted `size=` of the last seen notifications file. After a reboot, old offsets are discarded. If the notifications file was truncated or cleared while the app was stopped, startup compares `size=` to the current file and resets read state the same way. Appends alone do not clear read state.
 
 ## Build
 
