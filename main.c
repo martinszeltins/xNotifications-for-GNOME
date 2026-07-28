@@ -11,6 +11,26 @@
 #define EM_DASH "\xE2\x80\x94"
 #define BOOT_ID_PATH "/proc/sys/kernel/random/boot_id"
 
+static gboolean is_record_marker(const gchar *cursor, const gchar *end) {
+  return end - cursor >= 2 && g_ascii_isupper((gchar)cursor[0]) && cursor[1] == ' ';
+}
+
+static const gchar *find_record_start(const gchar *cursor, const gchar *contents,
+                                      const gchar *end) {
+  if (cursor == contents && is_record_marker(cursor, end))
+    return cursor;
+
+  while (cursor < end) {
+    const gchar *newline = g_strstr_len(cursor, end - cursor, "\n");
+    if (newline == NULL)
+      break;
+    cursor = newline + 1;
+    if (is_record_marker(cursor, end))
+      return cursor;
+  }
+  return NULL;
+}
+
 static const gchar *TOAST_CSS =
     "window.toast-window {"
     "  background-color: transparent;"
@@ -86,6 +106,11 @@ typedef struct {
   gchar *id;
   gchar *body;
 } Toast;
+
+typedef struct {
+  size_t offset;
+  gchar *body;
+} NotificationRecord;
 
 static GHashTable *read_ids = NULL;
 static GPtrArray *toasts = NULL;
@@ -210,6 +235,63 @@ static void mark_read(const gchar *id) {
   persist_read_file();
 }
 
+static void free_notification_record(gpointer data) {
+  NotificationRecord *record = data;
+  g_free(record->body);
+  g_free(record);
+}
+
+static GPtrArray *collect_notification_records(const gchar *contents, gsize length) {
+  GPtrArray *records = g_ptr_array_new_with_free_func(free_notification_record);
+  const gchar *cursor = contents;
+  const gchar *end = contents + length;
+
+  while (cursor < end) {
+    const gchar *start = find_record_start(cursor, contents, end);
+    if (start == NULL)
+      break;
+
+    const gchar *body_start = start + 2;
+    const gchar *dash = g_strstr_len(body_start, end - body_start, EM_DASH);
+    if (dash == NULL)
+      break;
+
+    gchar *body = g_strndup(body_start, dash - body_start);
+    g_strstrip(body);
+    if (body[0] != '\0') {
+      NotificationRecord *record = g_new(NotificationRecord, 1);
+      record->offset = (size_t)(start - contents);
+      record->body = body;
+      g_ptr_array_add(records, record);
+    } else {
+      g_free(body);
+    }
+
+    cursor = dash + strlen(EM_DASH);
+  }
+
+  return records;
+}
+
+static const gchar *notification_body_at_offset(GPtrArray *records, size_t offset) {
+  for (guint index = 0; index < records->len; index++) {
+    NotificationRecord *record = g_ptr_array_index(records, index);
+    if (record->offset == offset)
+      return record->body;
+  }
+  return NULL;
+}
+
+static GHashTable *build_offset_set(GPtrArray *records) {
+  GHashTable *offsets = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  for (guint index = 0; index < records->len; index++) {
+    NotificationRecord *record = g_ptr_array_index(records, index);
+    gchar *id = g_strdup_printf("%zu", record->offset);
+    g_hash_table_add(offsets, id);
+  }
+  return offsets;
+}
+
 static void restack_toasts(void) {
   GdkDisplay *display = gdk_display_get_default();
   GdkMonitor *monitor = gdk_display_get_primary_monitor(display);
@@ -251,6 +333,43 @@ static void remove_toast(Toast *toast) {
   g_free(toast->body);
   g_free(toast);
   restack_toasts();
+}
+
+static void reconcile_with_file(GPtrArray *records) {
+  GHashTable *current_offsets = build_offset_set(records);
+  gboolean read_state_changed = FALSE;
+
+  for (gint index = (gint)toasts->len - 1; index >= 0; index--) {
+    Toast *toast = g_ptr_array_index(toasts, index);
+    size_t offset = (size_t)g_ascii_strtoull(toast->id, NULL, 10);
+    const gchar *file_body = notification_body_at_offset(records, offset);
+
+    if (file_body == NULL || g_strcmp0(file_body, toast->body) != 0) {
+      mark_read(toast->id);
+      remove_toast(toast);
+    }
+  }
+
+  GList *stale_keys = NULL;
+  GHashTableIter iterator;
+  gpointer key = NULL;
+  g_hash_table_iter_init(&iterator, read_ids);
+  while (g_hash_table_iter_next(&iterator, &key, NULL)) {
+    if (!g_hash_table_contains(current_offsets, (const gchar *)key))
+      stale_keys = g_list_prepend(stale_keys, g_strdup((const gchar *)key));
+  }
+
+  for (GList *node = stale_keys; node != NULL; node = node->next) {
+    g_hash_table_remove(read_ids, (const gchar *)node->data);
+    read_state_changed = TRUE;
+    g_free(node->data);
+  }
+  g_list_free(stale_keys);
+
+  if (read_state_changed)
+    persist_read_file();
+
+  g_hash_table_destroy(current_offsets);
 }
 
 static void on_close_clicked(GtkButton *button, gpointer user_data) {
@@ -383,6 +502,9 @@ static void show_toast(const gchar *id, const gchar *body) {
 
 static void scan_notifications(void) {
   if (!g_file_test(notifications_path, G_FILE_TEST_EXISTS)) {
+    GPtrArray *records = g_ptr_array_new_with_free_func(free_notification_record);
+    reconcile_with_file(records);
+    g_ptr_array_unref(records);
     if (have_notifications_size && last_notifications_size > 0)
       reset_read_state();
     else if (g_hash_table_size(read_ids) > 0)
@@ -403,11 +525,15 @@ static void scan_notifications(void) {
     return;
   }
 
-  /* Truncate/clear (also on startup via persisted size=): offsets no longer valid. */
-  if (have_notifications_size && length < last_notifications_size)
+  GPtrArray *records = collect_notification_records(contents, length);
+  reconcile_with_file(records);
+
+  if (length == 0) {
     reset_read_state();
-  else if (!have_notifications_size && g_hash_table_size(read_ids) > 0 && length == 0)
-    reset_read_state();
+    g_ptr_array_unref(records);
+    g_free(contents);
+    return;
+  }
 
   if (!have_notifications_size || last_notifications_size != length) {
     last_notifications_size = length;
@@ -415,41 +541,14 @@ static void scan_notifications(void) {
     persist_read_file();
   }
 
-  const gchar *cursor = contents;
-  const gchar *end = contents + length;
-
-  while (cursor < end) {
-    const gchar *start = NULL;
-
-    if (cursor == contents) {
-      if (end - cursor >= 2 && cursor[0] == 'N' && cursor[1] == ' ')
-        start = cursor;
-    }
-    if (start == NULL) {
-      const gchar *found = g_strstr_len(cursor, end - cursor, "\nN ");
-      if (found == NULL)
-        break;
-      start = found + 1;
-    }
-
-    const gchar *body_start = start + 2;
-    const gchar *dash = g_strstr_len(body_start, end - body_start, EM_DASH);
-    if (dash == NULL)
-      break;
-
-    gchar *body = g_strndup(body_start, dash - body_start);
-    g_strstrip(body);
-    if (body[0] != '\0') {
-      /* Offset uniquely identifies each append, even with identical text. */
-      gchar *id = g_strdup_printf("%zu", (size_t)(start - contents));
-      show_toast(id, body);
-      g_free(id);
-    }
-    g_free(body);
-
-    cursor = dash + strlen(EM_DASH);
+  for (guint index = 0; index < records->len; index++) {
+    NotificationRecord *record = g_ptr_array_index(records, index);
+    gchar *id = g_strdup_printf("%zu", record->offset);
+    show_toast(id, record->body);
+    g_free(id);
   }
 
+  g_ptr_array_unref(records);
   g_free(contents);
 }
 

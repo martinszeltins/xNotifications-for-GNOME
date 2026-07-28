@@ -16,13 +16,13 @@ That extension pushes desktop notifications into `$XDG_RUNTIME_DIR/notifications
 
 ## Notification format
 
-New notifications are appended to the file. Each entry starts with `N ` and ends with an em dash (`—`):
+New notifications are appended to the file. Each entry starts with an uppercase letter and a space (for example `N ` or `C `) and ends with an em dash (`—`):
 
 ```text
 N [jira] Filter changed
 Removed:
 - FE development — 
-N HELLO — 
+C HELLO — 
 ```
 
 ## What it does
@@ -32,10 +32,11 @@ N HELLO —
 3. One window per notification, stacked upward from the bottom-left, kept above other windows.
 4. **Close** marks that notification as read and dismisses it.
 5. **Close All** marks every currently shown notification as read and dismisses them all.
+6. When you mark a notification as read in GNOME, the extension removes it from the runtime file; xNotifications detects that and dismisses the matching toast automatically.
 
 Read state is stored in a `read` file next to the app binary. Each notification is identified by its byte offset in the notifications file, so identical messages can still appear separately.
 
-The runtime notifications file is cleared on reboot (it lives under `$XDG_RUNTIME_DIR`). The `read` file is therefore **boot-scoped**: it starts with `boot=<boot-id>` from `/proc/sys/kernel/random/boot_id`, plus a persisted `size=` of the last seen notifications file. After a reboot, old offsets are discarded. If the notifications file was truncated or cleared while the app was stopped, startup compares `size=` to the current file and resets read state the same way. Appends alone do not clear read state.
+The runtime notifications file is cleared on reboot (it lives under `$XDG_RUNTIME_DIR`). The `read` file is therefore **boot-scoped**: it starts with `boot=<boot-id>` from `/proc/sys/kernel/random/boot_id`, plus a persisted `size=` of the last seen notifications file. After a reboot, old offsets are discarded. If the notifications file is empty or missing, read state is reset. When the extension removes individual entries (for example after marking them read in GNOME), the app reconciles visible toasts and read offsets against the current file instead of clearing all read state.
 
 ## Build
 
